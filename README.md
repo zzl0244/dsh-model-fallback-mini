@@ -107,6 +107,15 @@ plugin_manager({ action: "install_bundle", target: "/absolute/path/to/dsh-model-
 插件只往自己的 `cordis.patch.yml` 里插一行，**不改** profile 的 `cordis.patch.yml`。
 宿主侧改动需重启 DSH；客户端改动走 HMR。
 
+
+### 局域网直连（NAS 包仓库，不需要外网）
+
+同一局域网内可以直接从 NAS 上的只读包仓库拉预编译包（**不碰 GitHub、不碰 npm**）：
+
+```bash
+dsh plugin --profile web add http://192.168.2.108:8901/dsh-model-fallback-mini-0.1.0.tgz
+```
+
 ## 注意与限制
 
 - **备用路由的计费按主模型定价**：被兜底的那一轮，usage 仍按主模型的价格记账。

@@ -112,6 +112,16 @@ The plugin only inserts one row in its own `cordis.patch.yml`; it never edits th
 `cordis.patch.yml`. Host-side changes need a DSH restart; client-side changes arrive through
 HMR.
 
+
+### LAN install (read-only package repository on the NAS)
+
+On the same LAN you can pull the prebuilt package straight from the read-only repository on
+the NAS (**no GitHub, no npm** involved):
+
+```bash
+dsh plugin --profile web add http://192.168.2.108:8901/dsh-model-fallback-mini-0.1.0.tgz
+```
+
 ## Caveats and limitations
 
 - **A fallback request is billed at the primary model's price**: the usage of the rerouted turn
