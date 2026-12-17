@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Model fallback",
+    "description": "When the primary model hits a quota limit, a rate limit, an authentication failure or a provider outage, the same turn switches to a fallback route instead of failing. Configure up to three fallback routes in Settings; the plugin announces the switch before the retry."
+  }
+}

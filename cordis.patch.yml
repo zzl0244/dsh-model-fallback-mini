@@ -1,0 +1,14 @@
+# 只插一行：把 model-fallback-mini 挂进 web profile。
+# 不改任何官方条目；卸载时删 profile package.json 里 dependencies 与
+# dsh.profile.bundles 两处包名 + 删 node_modules 符号链接即可。
+- insert:
+    - id: model-fallback-mini
+      name: dsh-model-fallback-mini
+      config:
+        # 1~3 条备用路由，按顺序尝试；建议配本地/免费模型。
+        # 默认为空 = 不启用任何自动切换，需在设置页「模型兜底」里配置。
+        # （付费备用的 usage 会按主模型定价记账）
+        fallbacks: []
+        # 可选：限定「哪些主模型」才允许兜底；留空 = 任意主模型都可兜底。
+        # 例：[{ provider: deepseek, model: deepseek-chat }]
+        heads: []

@@ -1,0 +1,68 @@
+{
+  "name": "dsh-model-fallback-mini",
+  "version": "0.1.0",
+  "description": "Model fallback plugin for DSH: when the primary model hits a quota limit, a rate limit, an auth failure or a provider outage, the same turn switches to a fallback route instead of failing.",
+  "license": "MIT",
+  "author": "zzl0244",
+  "homepage": "https://github.com/zzl0244/dsh-model-fallback-mini",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zzl0244/dsh-model-fallback-mini.git"
+  },
+  "bugs": {
+    "url": "https://github.com/zzl0244/dsh-model-fallback-mini/issues"
+  },
+  "keywords": [
+    "deepseek",
+    "dsh",
+    "dsh-plugin",
+    "llm",
+    "fallback",
+    "model"
+  ],
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "default": "./client.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "lib",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "locale/*.json",
+    "LICENSE",
+    "README.md",
+    "README.en.md"
+  ],
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.3.0-rc.1 <0.4.0-0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
