@@ -1,7 +1,7 @@
 {
   "name": "dsh-model-fallback-mini",
-  "version": "0.1.1",
-  "description": "Model fallback plugin for DSH: when the primary model hits a quota limit, a rate limit, an auth failure or a provider outage, the same turn switches to a fallback route instead of failing.",
+  "version": "0.2.1",
+  "description": "Model fallback plugin for DSH: when the primary model hits a quota limit, a rate limit, an auth failure or a provider outage, the same turn switches to a fallback route instead of failing; transient busy errors get bounded backoff retries on the primary route first.",
   "license": "MIT",
   "author": "zzl0244",
   "homepage": "https://github.com/zzl0244/dsh-model-fallback-mini",

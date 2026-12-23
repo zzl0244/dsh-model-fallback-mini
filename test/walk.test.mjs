@@ -1,32 +1,24 @@
-// 走查状态机单测：假 ctx + 假流注入，覆盖 PLAN §5 第 2 组全部场景。
+// v0.2.0 挪层单测：agent/request-error 瀑布 + agent/request 方言剥离 + pre-step 播报。
 // 通过 apply(ctx, config) 注册真实监听器后驱动，不直接调内部函数。
+// 瀑布语义：监听器返回 {kind:'retry'} = 接管；调 next() = 放行；默认 undefined = 终止。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { apply, MARK } from '../lib/index.js'
+import { apply, busyPolicy } from '../lib/index.js'
+
+// 忙退避延迟置 0：单测不真等 2s/4s/8s。
+busyPolicy.delaysMs = [0, 0, 0]
 
 // ── 假件 ──────────────────────────────────────────────
-async function* streamOf(chunks) {
-  for (const c of chunks) yield c
-}
-
-function makeCtx(streamFactories, modelInfo) {
-  const listeners = { 'llm/stream': [], 'agent/pre-step': [] }
+function makeCtx(modelInfo) {
+  const listeners = { 'agent/request-error': [], 'agent/request': [], 'agent/pre-step': [] }
   const logs = []
-  const dispatched = []
   const selections = []
-  const queue = [...streamFactories]
   const ctx = {
     logger: {
       info: (...args) => logs.push({ level: 'info', args }),
       warn: (...args) => logs.push({ level: 'warn', args }),
     },
     llm: {
-      stream(options) {
-        dispatched.push(options)
-        const factory = queue.shift()
-        if (!factory) throw new Error('no more scripted streams')
-        return factory(options)
-      },
       resolveModelInfo: async () => modelInfo ?? { reasoning: { efforts: [{ id: 'high' }] }, defaultMaxTokens: 8000 },
     },
     on(event, fn) { listeners[event].push(fn) },
@@ -34,7 +26,6 @@ function makeCtx(streamFactories, modelInfo) {
       if (name === 'agents') return { get: () => ({ model: { select: (sel) => selections.push(sel) } }) }
       return undefined
     },
-    __dispatched: dispatched,
     __logs: logs,
     __listeners: listeners,
     __selections: selections,
@@ -42,21 +33,25 @@ function makeCtx(streamFactories, modelInfo) {
   return ctx
 }
 
-async function collect(stream) {
-  const out = []
-  for await (const chunk of stream) out.push(chunk)
-  return out
+const hard = (code = 'QUOTA', message = 'quota exceeded') => ({ code, message })
+
+// 驱动 agent/request-error 瀑布；next 记录是否被放行。
+async function fireError(ctx, { provider = 'main', failure, turn = 1, step = 1, sessionId = 's1', aborted = false } = {}) {
+  let delegated = false
+  const action = await ctx.__listeners['agent/request-error'][0](
+    { agent: { session: { id: sessionId } }, turn, step, provider, failure, signal: { aborted } },
+    async () => { delegated = true; return undefined },
+  )
+  return { action, delegated }
 }
 
-function convOptions(over = {}) {
-  return { provider: 'main', model: 'm1', sessionId: 's1', toolHistory: [], ...over }
+// 驱动 agent/request 瀑布；next 返回脚本 config。
+async function fireRequest(ctx, config, { turn = 1, step = 1, sessionId = 's1' } = {}) {
+  return ctx.__listeners['agent/request'][0](
+    { agent: { session: { id: sessionId } }, turn, step, signal: { aborted: false } },
+    async () => config,
+  )
 }
-
-const usage = n => ({ type: 'usage', usage: { input: n } })
-const blockStart = i => ({ type: 'block-start', index: i })
-const textDelta = t => ({ type: 'text-delta', text: t })
-const errFinish = (code, message) => ({ type: 'finish', reason: { kind: 'error', failure: { code, message } } })
-const stopFinish = () => ({ type: 'finish', reason: { kind: 'stop' } })
 
 async function firePreStep(ctx, sessionId = 's1') {
   return ctx.__listeners['agent/pre-step'][0](
@@ -65,17 +60,15 @@ async function firePreStep(ctx, sessionId = 's1') {
   )
 }
 
-// ── 1. 硬伤无内容 → 切换 → 备用成功 + 播报 ──────────────
-test('硬伤切换：chunk 完整转发 + 播报入队 + 日志', async () => {
-  const ctx = makeCtx([() => streamOf([usage(9), stopFinish()])])
+// ── 1. 硬伤 → {kind:'retry'} + 同步选择 + 播报 + 日志 ──────────────
+test('硬伤：接管重试 + 选择翻兜底 + 播报入队 + 日志', async () => {
+  const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const upstream = streamOf([errFinish('QUOTA', 'quota exceeded')])
-  const chunks = await collect(ctx.__listeners['llm/stream'][0](convOptions(), () => upstream))
-  assert.deepEqual(chunks, [usage(9), stopFinish()])
-  assert.equal(ctx.__dispatched.length, 1)
-  assert.equal(ctx.__dispatched[0].provider, 'fb')               // B3：换路由本体
-  assert.equal(ctx.__dispatched[0].model, 'm2')
-  assert.equal(ctx.__dispatched[0][MARK], true)                  // 重入标记
+  const { action, delegated } = await fireError(ctx, { failure: hard() })
+  assert.deepEqual(action, { kind: 'retry' })
+  assert.equal(delegated, false)
+  assert.deepEqual(ctx.__selections, [{ provider: 'fb', model: 'm2' }])
+  assert.ok(ctx.__logs.some(l => l.level === 'info' && String(l.args[0]).includes('fallback switch')))
   // 播报
   const decision = await firePreStep(ctx)
   assert.equal(decision.messages.length, 1)
@@ -89,298 +82,181 @@ test('硬伤切换：chunk 完整转发 + 播报入队 + 日志', async () => {
   // 注入后即删：第二次 pre-step 不再追加
   const again = await firePreStep(ctx)
   assert.equal(again.messages.length, 0)
-  // 日志
-  assert.ok(ctx.__logs.some(l => l.level === 'info' && String(l.args[0]).includes('fallback switch')))
 })
 
-// ── 2. B2 回归：[主,A,B] 主挂→A、A挂→B，不重试 A ──────────
-test('tried 集合：A 挂后选 B，不重试 A', async () => {
-  const ctx = makeCtx([
-    () => streamOf([errFinish('SERVER', '5xx')]),                // A 跳
-    () => streamOf([stopFinish()]),                              // B 跳
-  ])
+// ── 2. B2 回归：[主,A,B] 主挂→A、A挂→B，不重试 A；全挂放行 ──────────
+test('tried 集合：A 挂后选 B，不重试 A；全挂 next() 终止', async () => {
+  const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'A', model: 'm' }, { provider: 'B', model: 'm' }] })
-  const upstream = streamOf([errFinish('QUOTA', 'x')])
-  const chunks = await collect(ctx.__listeners['llm/stream'][0](convOptions(), () => upstream))
-  assert.deepEqual(chunks, [stopFinish()])
-  assert.equal(ctx.__dispatched.length, 2)
-  assert.equal(ctx.__dispatched[0].provider, 'A')
-  assert.equal(ctx.__dispatched[1].provider, 'B')
+  const r1 = await fireError(ctx, { failure: hard('QUOTA', 'x') })
+  assert.deepEqual(r1.action, { kind: 'retry' })
+  assert.deepEqual(ctx.__selections.at(-1), { provider: 'A', model: 'm' })
+  // A 挂（同 step 再失败，provider=A）→ 选 B
+  const r2 = await fireError(ctx, { provider: 'A', failure: hard('SERVER', 'A 挂') })
+  assert.deepEqual(r2.action, { kind: 'retry' })
+  assert.deepEqual(ctx.__selections.at(-1), { provider: 'B', model: 'm' })
+  // B 挂 → 全试完，放行（失败终止）
+  const r3 = await fireError(ctx, { provider: 'B', failure: hard('SERVER', 'B 挂') })
+  assert.equal(r3.action, undefined)
+  assert.equal(r3.delegated, true)
 })
 
-// ── 3. B3 回归：冻结源对象不抛 + 派发的 options 已换路由 ────
-test('冻结 options：adaptOptions 先复制，换跳正常', async () => {
-  const ctx = makeCtx([() => streamOf([stopFinish()])])
+// ── 3. 软故障 → next()，不切 ────────────────────────────────────
+test('软故障：放行宿主，不切不播报', async () => {
+  const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const options = Object.freeze(convOptions())
-  const upstream = streamOf([errFinish('AUTH', '401')])
-  const chunks = await collect(ctx.__listeners['llm/stream'][0](options, () => upstream))
-  assert.deepEqual(chunks, [stopFinish()])
-  assert.equal(ctx.__dispatched[0].provider, 'fb')
+  const { action, delegated } = await fireError(ctx, { failure: hard('TIMEOUT', 'slow') })
+  assert.equal(action, undefined)
+  assert.equal(delegated, true)
+  assert.equal(ctx.__selections.length, 0)
+  const decision = await firePreStep(ctx)
+  assert.equal(decision.messages.length, 0)
 })
 
-// ── 4. 软故障不切 ────────────────────────────────────
-test('软故障：不切，error 原样下发，宿主接管', async () => {
-  const ctx = makeCtx([() => streamOf([stopFinish()])])
+// ── 4. abort → 放行不白打 ────────────────────────────────────────
+test('abort：硬伤但用户已停止 → 放行，不切', async () => {
+  const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const upstream = streamOf([errFinish('TIMEOUT', 'timeout')])
-  const chunks = await collect(ctx.__listeners['llm/stream'][0](convOptions(), () => upstream))
-  assert.deepEqual(chunks, [errFinish('TIMEOUT', 'timeout')])
-  assert.equal(ctx.__dispatched.length, 0)
+  const { action, delegated } = await fireError(ctx, { failure: hard(), aborted: true })
+  assert.equal(action, undefined)
+  assert.equal(delegated, true)
+  assert.equal(ctx.__selections.length, 0)
 })
 
-// ── 5. S1：内容已出（含 block-start）后硬伤 → 不切 ───────
-test('内容已出后硬伤：不切', async () => {
-  const ctx = makeCtx([() => streamOf([stopFinish()])])
+// ── 5. 步骤隔离：不同 step 各自独立 tried ─────────────────────────
+test('tried 按 session|turn|step 隔离：新 step 重新从主路由开始', async () => {
+  const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const upstream = streamOf([blockStart(0), textDelta('半截'), errFinish('QUOTA', 'x')])
-  const chunks = await collect(ctx.__listeners['llm/stream'][0](convOptions(), () => upstream))
-  assert.deepEqual(chunks, [blockStart(0), textDelta('半截'), errFinish('QUOTA', 'x')])
-  assert.equal(ctx.__dispatched.length, 0)
+  const r1 = await fireError(ctx, { failure: hard(), step: 1 })
+  assert.deepEqual(r1.action, { kind: 'retry' })
+  // step 2 再次硬伤：fb 在 step 1 已试过，但 step 2 是独立键 → 仍可切 fb
+  const r2 = await fireError(ctx, { failure: hard(), step: 2 })
+  assert.deepEqual(r2.action, { kind: 'retry' })
+  assert.equal(ctx.__selections.length, 2)
 })
 
-test('S1：只发过 block-start 也置 committed（第二个 block-start 是 no-op）', async () => {
-  const ctx = makeCtx([() => streamOf([stopFinish()])])
-  apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const upstream = streamOf([blockStart(0), errFinish('SERVER', 'x')])
-  const chunks = await collect(ctx.__listeners['llm/stream'][0](convOptions(), () => upstream))
-  assert.deepEqual(chunks, [blockStart(0), errFinish('SERVER', 'x')])
-  assert.equal(ctx.__dispatched.length, 0)
-})
-
-// ── 6. 全挂 → 最后一个 error chunk 下发 ────────────────
-test('所有备用都挂：最后一个失败以 error chunk 下发', async () => {
-  const ctx = makeCtx([() => streamOf([errFinish('SERVER', 'A 也挂')])])
-  apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const upstream = streamOf([errFinish('QUOTA', 'x')])
-  const chunks = await collect(ctx.__listeners['llm/stream'][0](convOptions(), () => upstream))
-  assert.equal(chunks.length, 1)
-  assert.equal(chunks[0].type, 'finish')
-  assert.equal(chunks[0].reason.kind, 'error')
-  assert.equal(chunks[0].reason.failure.code, 'SERVER')          // 最后一个失败的码
-})
-
-// ── 7. 重入守护 ─────────────────────────────────────
-test('重入守护：带 MARK 的 options 直通', async () => {
-  const ctx = makeCtx([])
-  apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const options = { ...convOptions(), [MARK]: true }
-  const upstream = streamOf([stopFinish()])
-  const returned = ctx.__listeners['llm/stream'][0](options, () => upstream)
-  assert.equal(returned, upstream)                               // 原样返回 next() 的流
-})
-
-// ── 8. usage 语义：失败跳 usage 随跳丢弃 ──────────────
-test('usage：失败跳的 usage 丢弃，最终只有备用跳的', async () => {
-  const ctx = makeCtx([() => streamOf([usage(2), stopFinish()])])
-  apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const upstream = streamOf([usage(1), errFinish('QUOTA', 'x')])
-  const chunks = await collect(ctx.__listeners['llm/stream'][0](convOptions(), () => upstream))
-  assert.deepEqual(chunks, [usage(2), stopFinish()])             // usage(1) 已丢弃
-})
-
-// ── 9. abort 直通 ───────────────────────────────────
-test('abort：finish(aborted) 直通，前置 usage 先 flush', async () => {
-  const ctx = makeCtx([() => streamOf([stopFinish()])])
-  apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const aborted = { type: 'finish', reason: { kind: 'aborted' } }
-  const upstream = streamOf([usage(1), aborted])
-  const chunks = await collect(ctx.__listeners['llm/stream'][0](convOptions(), () => upstream))
-  assert.deepEqual(chunks, [usage(1), aborted])
-  assert.equal(ctx.__dispatched.length, 0)
-})
-
-// ── 10. S4：换跳前 signal 已 abort → 发 aborted finish，不白打 ──
-test('S4：硬伤但用户已停止 → aborted finish，不换跳', async () => {
-  const ctx = makeCtx([() => streamOf([stopFinish()])])
-  apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const upstream = streamOf([errFinish('QUOTA', 'x')])
-  const chunks = await collect(ctx.__listeners['llm/stream'][0](convOptions({ signal: { aborted: true } }), () => upstream))
-  assert.equal(chunks.length, 1)
-  assert.equal(chunks[0].reason.kind, 'aborted')
-  assert.equal(ctx.__dispatched.length, 0)
-})
-
-// ── 11. 中间件 throw（非 LLM 形状）→ 原样上抛 ─────────
-test('中间件 throw：无码 Error 原样上抛，不换跳', async () => {
-  const ctx = makeCtx([() => streamOf([stopFinish()])])
-  apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  async function* boom() { throw new Error('checkpoint flush failed') }
-  await assert.rejects(
-    collect(ctx.__listeners['llm/stream'][0](convOptions(), () => boom())),
-    /checkpoint flush failed/,
-  )
-  assert.equal(ctx.__dispatched.length, 0)
-})
-
-test('软码 shaped throw：原样上抛，不换跳', async () => {
-  const ctx = makeCtx([() => streamOf([stopFinish()])])
-  apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  async function* boom() { throw { code: 'TRANSPORT', message: 'socket hang up' } }
-  await assert.rejects(
-    collect(ctx.__listeners['llm/stream'][0](convOptions(), () => boom())),
-    err => err.code === 'TRANSPORT' && err.message === 'socket hang up',   // throw 的是普通对象，用谓词
-  )
-  assert.equal(ctx.__dispatched.length, 0)
-})
-
-// ── 12. repair：chunk 形态 ──────────────────────────
-test('repair（chunk 形态）：剥 reasoningEffort 重打，yield 重打流的完整 chunk', async () => {
-  const ctx = makeCtx([() => streamOf([stopFinish()])])
-  apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const upstream = streamOf([errFinish('UNSUPPORTED_REASONING_EFFORT', 'not supported')])
-  const chunks = await collect(ctx.__listeners['llm/stream'][0](convOptions({ reasoningEffort: 'high' }), () => upstream))
-  assert.deepEqual(chunks, [stopFinish()])                       // B1：重打后必须消费到新流
-  assert.equal(ctx.__dispatched.length, 1)
-  assert.equal(ctx.__dispatched[0].provider, 'main')             // repair 不换路由
-  assert.equal(ctx.__dispatched[0].reasoningEffort, undefined)   // 已剥
-  assert.equal(ctx.__dispatched[0][MARK], true)
-})
-
-// ── 13. repair：throw 形态 ──────────────────────────
-test('repair（throw 形态）：同样进 repair 分支', async () => {
-  const ctx = makeCtx([() => streamOf([stopFinish()])])
-  apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  async function* boom() { throw { code: 'UNSUPPORTED_REASONING_EFFORT', message: 'x' } }
-  const chunks = await collect(ctx.__listeners['llm/stream'][0](convOptions({ reasoningEffort: 'high' }), () => boom()))
-  assert.deepEqual(chunks, [stopFinish()])
-  assert.equal(ctx.__dispatched.length, 1)
-  assert.equal(ctx.__dispatched[0].reasoningEffort, undefined)
-})
-
-// ── 14. repair 至多 1 次；修复后再硬挂 → 换跳 ─────────
-test('repair 后再硬挂：换跳（台账已挡第二次 repair）', async () => {
-  const ctx = makeCtx([
-    () => streamOf([errFinish('SERVER', 'still dead')]),               // 修复重打仍失败（硬码）
-    () => streamOf([stopFinish()]),                                     // 换跳后成功
-  ])
-  apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const upstream = streamOf([errFinish('UNSUPPORTED_REASONING_EFFORT', 'x')])
-  const chunks = await collect(ctx.__listeners['llm/stream'][0](convOptions({ reasoningEffort: 'high' }), () => upstream))
-  assert.deepEqual(chunks, [stopFinish()])
-  assert.equal(ctx.__dispatched.length, 2)
-  assert.equal(ctx.__dispatched[0].provider, 'main')               // repair 重打（同路由）
-  assert.equal(ctx.__dispatched[1].provider, 'fb')                 // 然后换跳
-})
-
-test('repair 台账：第二次同类失败不再 repair（软码 → error chunk 下发，宿主接管）', async () => {
-  const ctx = makeCtx([() => streamOf([errFinish('UNSUPPORTED_REASONING_EFFORT', 'again')])])
-  apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  async function* head() {
-    yield errFinish('UNSUPPORTED_REASONING_EFFORT', 'x')           // 第一次 → repair
-  }
-  // 重打流仍返回同类失败：台账已挡 ⇒ 不再 repair；它不在硬集 ⇒ 软 ⇒ 原样下发，宿主接管
-  const chunks = await collect(ctx.__listeners['llm/stream'][0](convOptions({ reasoningEffort: 'high' }), () => head()))
-  assert.equal(chunks.length, 1)
-  assert.equal(chunks[0].reason.failure.code, 'UNSUPPORTED_REASONING_EFFORT')
-  assert.equal(chunks[0].reason.failure.message, 'again')
-  assert.equal(ctx.__dispatched.length, 1)                        // 只有 repair 重打，无换跳
-})
-
-// ── 15. S2：备用跳 finish 的 replayState 被丢弃 ──────
-test('S2：备用跳 replayState 丢弃，主跳保留', async () => {
-  const ctx = makeCtx([() => streamOf([{ type: 'finish', reason: { kind: 'stop' }, replayState: { a: 1 } }])])
-  apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const upstream = streamOf([errFinish('QUOTA', 'x')])
-  const chunks = await collect(ctx.__listeners['llm/stream'][0](convOptions(), () => upstream))
-  assert.equal(chunks.length, 1)
-  // 备用跳：replayState 必须「删键」而非置 undefined（否则 snapshotJsonValue 判不可序列化 ⇒ 内核抛 TypeError）
-  assert.ok(!('replayState' in chunks[0]), 'stripped chunk must not carry a replayState key')
-  assert.equal(JSON.stringify(JSON.parse(JSON.stringify(chunks[0]))), JSON.stringify(chunks[0]))  // 无损 JSON 往返
-})
-
-test('S2：主跳（未换跳）finish 的 replayState 保留', async () => {
-  const ctx = makeCtx([])
-  apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const upstream = streamOf([{ type: 'finish', reason: { kind: 'stop' }, replayState: { a: 1 } }])
-  const chunks = await collect(ctx.__listeners['llm/stream'][0](convOptions(), () => upstream))
-  assert.deepEqual(chunks[0].replayState, { a: 1 })
-})
-
-// ── 16. heads 过滤 ──────────────────────────────────
-test('heads 过滤：不命中直通，命中接管', async () => {
-  const ctx = makeCtx([() => streamOf([stopFinish()])])
+// ── 6. heads 过滤（v0.2.0 只按 provider）──────────────────────────
+test('heads：provider 命中接管，不命中放行', async () => {
+  const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }], heads: [{ provider: 'main', model: 'm1' }] })
-  // 命中
-  const upstream1 = streamOf([errFinish('QUOTA', 'x')])
-  const chunks1 = await collect(ctx.__listeners['llm/stream'][0](convOptions(), () => upstream1))
-  assert.deepEqual(chunks1, [stopFinish()])
-  // 不命中
-  const upstream2 = streamOf([errFinish('QUOTA', 'x')])
-  const chunks2 = await collect(ctx.__listeners['llm/stream'][0](convOptions({ provider: 'other', model: 'x' }), () => upstream2))
-  assert.deepEqual(chunks2, [errFinish('QUOTA', 'x')])
-  assert.equal(ctx.__dispatched.length, 1)
+  const r1 = await fireError(ctx, { failure: hard() })
+  assert.deepEqual(r1.action, { kind: 'retry' })
+  const r2 = await fireError(ctx, { provider: 'other', failure: hard() })
+  assert.equal(r2.action, undefined)
+  assert.equal(r2.delegated, true)
 })
 
-// ── 17. P10/B2：辅助调用与旁路调用切换但不播报 ─────────
-test('P10：purpose 辅助调用切换只记日志不记播报', async () => {
-  const ctx = makeCtx([() => streamOf([stopFinish()])])
+// ── 7. 方言主动剥：兜底路由上剥不支持 effort / 超限 maxTokens ──────
+test('agent/request：兜底路由剥不支持的 reasoningEffort 与超限 maxTokens', async () => {
+  const ctx = makeCtx({ reasoning: { efforts: [{ id: 'low' }] }, defaultMaxTokens: 4000 })
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const upstream = streamOf([errFinish('QUOTA', 'x')])
-  const chunks = await collect(ctx.__listeners['llm/stream'][0](convOptions({ purpose: 'session-title' }), () => upstream))
-  assert.deepEqual(chunks, [stopFinish()])                        // 切换照常发生
-  const decision = await firePreStep(ctx)
-  assert.equal(decision.messages.length, 0)                       // 但不播报
+  const out = await fireRequest(ctx, { provider: 'fb', model: 'm2', reasoningEffort: 'high', maxTokens: 9000 })
+  assert.equal(out.reasoningEffort, undefined)
+  assert.equal(out.maxTokens, undefined)
 })
 
-test('B2：drawai 形态（有 system）切换但不播报', async () => {
-  const ctx = makeCtx([() => streamOf([stopFinish()])])
+test('agent/request：主路由（非兜底、无台账）不动', async () => {
+  const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const upstream = streamOf([errFinish('QUOTA', 'x')])
-  const chunks = await collect(ctx.__listeners['llm/stream'][0](convOptions({ system: '你是绘图规划器' }), () => upstream))
-  assert.deepEqual(chunks, [stopFinish()])
-  const decision = await firePreStep(ctx)
-  assert.equal(decision.messages.length, 0)
+  const cfg = { provider: 'main', model: 'm1', reasoningEffort: 'high', maxTokens: 9000 }
+  const out = await fireRequest(ctx, cfg)
+  assert.equal(out, cfg)
 })
 
-test('B2：无 toolHistory 的会话调用不播报', async () => {
-  const ctx = makeCtx([() => streamOf([stopFinish()])])
+// ── 8. reactive repair：UNSUPPORTED_REASONING_EFFORT → retry + 台账剥 ──
+test('reactive repair：effort 不支持 → {kind:retry}，重试请求已剥；同字段不再修', async () => {
+  const ctx = makeCtx({ reasoning: { efforts: [] }, defaultMaxTokens: 8000 })
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const upstream = streamOf([errFinish('QUOTA', 'x')])
-  const chunks = await collect(ctx.__listeners['llm/stream'][0](convOptions({ toolHistory: undefined }), () => upstream))
-  assert.deepEqual(chunks, [stopFinish()])
-  const decision = await firePreStep(ctx)
-  assert.equal(decision.messages.length, 0)
+  const r1 = await fireError(ctx, { failure: hard('UNSUPPORTED_REASONING_EFFORT', 'not supported') })
+  assert.deepEqual(r1.action, { kind: 'retry' })
+  assert.ok(ctx.__logs.some(l => String(l.args[0]).includes('fallback repair')))
+  // 重试请求到达 agent/request：台账在场 → 无条件剥 effort
+  const out = await fireRequest(ctx, { provider: 'main', model: 'm1', reasoningEffort: 'high' })
+  assert.equal(out.reasoningEffort, undefined)
+  // 同 step 再次同类失败：台账挡第二次 repair → 它不在硬集 ⇒ 软 ⇒ 放行
+  const r2 = await fireError(ctx, { failure: hard('UNSUPPORTED_REASONING_EFFORT', 'again') })
+  assert.equal(r2.action, undefined)
+  assert.equal(r2.delegated, true)
 })
 
-// ── 18. pre-step 直通分支 ───────────────────────────
+// ── 9. reactive repair：max_tokens 拒绝（INVALID_REQUEST + 文案）──────
+test('reactive repair：max_tokens 拒绝 → retry + 重试请求剥 maxTokens', async () => {
+  const ctx = makeCtx()
+  apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
+  const r = await fireError(ctx, { failure: hard('INVALID_REQUEST', 'max_tokens is invalid: too large') })
+  assert.deepEqual(r.action, { kind: 'retry' })
+  const out = await fireRequest(ctx, { provider: 'main', model: 'm1', maxTokens: 99999 })
+  assert.equal(out.maxTokens, undefined)
+})
+
+test('reactive repair 判据：INVALID_REQUEST 无 max_tokens 文案 → 不修', async () => {
+  const ctx = makeCtx()
+  apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
+  const { action, delegated } = await fireError(ctx, { failure: hard('INVALID_REQUEST', 'bad image') })
+  assert.equal(action, undefined)
+  assert.equal(delegated, true)
+})
+
+// ── 10. 播报与 pre-step 直通分支 ─────────────────────────────────
 test('pre-step：reject 决策直通，播报保留待下次', async () => {
-  const ctx = makeCtx([() => streamOf([stopFinish()])])
+  const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const upstream = streamOf([errFinish('QUOTA', 'x')])
-  await collect(ctx.__listeners['llm/stream'][0](convOptions(), () => upstream))
+  await fireError(ctx, { failure: hard() })
   const rejectDecision = await ctx.__listeners['agent/pre-step'][0](
     { agent: { session: { id: 's1' } }, signal: { aborted: false } },
     async () => ({ kind: 'reject', reason: 'x' }),
   )
   assert.equal(rejectDecision.kind, 'reject')
-  // 下一次 accept 决策仍能拿到播报
   const ok = await firePreStep(ctx)
   assert.equal(ok.messages.length, 1)
 })
 
-// ── 19. 防御：流无终止 finish 即结束 ─────────────────
-test('防御：流提前结束（无 finish）→ 正常返回，不换跳', async () => {
-  const ctx = makeCtx([() => streamOf([stopFinish()])])
+// ── 11. 额度词表仍生效（文案证据优先于码）──────────────────────────
+test('额度词表：软码但命中「余额不足」→ 按硬伤切', async () => {
+  const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const upstream = streamOf([textDelta('半截无终止')])
-  const chunks = await collect(ctx.__listeners['llm/stream'][0](convOptions(), () => upstream))
-  assert.deepEqual(chunks, [textDelta('半截无终止')])
-  assert.equal(ctx.__dispatched.length, 0)
+  const { action } = await fireError(ctx, { failure: hard('INVALID_REQUEST', '账户 余额不足') })
+  assert.deepEqual(action, { kind: 'retry' })
 })
-// ── 换跳同步会话选择（UI 选择器翻到兜底模型）──────
-test('硬伤换跳：agent.model.select 被调用为兜底路由', async () => {
-  const ctx = makeCtx([() => streamOf([textDelta('ok')])])
+
+// ── 12. v0.2.1 忙词退避：先原路由重试，次数用完才切兜底 ─────────────
+test('忙词：前 3 次原路由退避重试（不切兜底），第 4 次才切', async () => {
+  const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const upstream = streamOf([errFinish('QUOTA', 'quota exceeded')])
-  await collect(ctx.__listeners['llm/stream'][0](convOptions(), () => upstream))
+  const busy = hard('SERVER', '模型服务当前繁忙')
+  // 第 1~3 次（同 step）：忙退避 → {kind:'retry'}，不动会话选择
+  for (let i = 1; i <= 3; i++) {
+    const r = await fireError(ctx, { failure: busy, step: 1 })
+    assert.deepEqual(r.action, { kind: 'retry' }, `第 ${i} 次应忙退避`)
+    assert.equal(ctx.__selections.length, 0)
+  }
+  assert.ok(ctx.__logs.filter(l => String(l.args[0]).includes('fallback busy retry')).length === 3)
+  // 同 step 第 4 次：次数用完 → 硬伤切兜底
+  const r4 = await fireError(ctx, { failure: busy, step: 1 })
+  assert.deepEqual(r4.action, { kind: 'retry' })
   assert.deepEqual(ctx.__selections, [{ provider: 'fb', model: 'm2' }])
 })
 
-test('软故障不换跳：不调用 select', async () => {
-  const ctx = makeCtx([])
+test('忙词：次数用完且码为软 → 放行宿主（不切）', async () => {
+  const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const upstream = streamOf([errFinish('TIMEOUT', 'slow')])
-  await collect(ctx.__listeners['llm/stream'][0](convOptions(), () => upstream))
+  const busySoft = hard('TIMEOUT', 'service busy, try again later')
+  for (let i = 1; i <= 3; i++) await fireError(ctx, { failure: busySoft, step: 1 })
+  const r = await fireError(ctx, { failure: busySoft, step: 1 })
+  assert.equal(r.action, undefined)                                // TIMEOUT 软码 + 忙次数用完 → next()
+  assert.equal(r.delegated, true)
+  assert.equal(ctx.__selections.length, 0)
+})
+
+test('忙词：台账按 step 隔离，新 step 重新有 3 次退避', async () => {
+  const ctx = makeCtx()
+  apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
+  const busy = hard('SERVER', '模型服务当前繁忙')
+  await fireError(ctx, { failure: busy, step: 1 })
+  await fireError(ctx, { failure: busy, step: 1 })
+  await fireError(ctx, { failure: busy, step: 1 })
+  // step 1 用完；step 2 独立计数 → 仍退避不切
+  const r = await fireError(ctx, { failure: busy, step: 2 })
+  assert.deepEqual(r.action, { kind: 'retry' })
   assert.equal(ctx.__selections.length, 0)
 })
