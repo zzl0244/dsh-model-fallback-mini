@@ -53,9 +53,10 @@ async function fireRequest(ctx, config, { turn = 1, step = 1, sessionId = 's1' }
   )
 }
 
-async function firePreStep(ctx, sessionId = 's1') {
+async function firePreStep(ctx, sessionId = 's1', selection = undefined) {
+  // payload 带 modelSelection（loop preStep 的真实形状：selection 随 payload 下发，不在 decision 里）
   return ctx.__listeners['agent/pre-step'][0](
-    { agent: { session: { id: sessionId } }, signal: { aborted: false } },
+    { agent: { session: { id: sessionId } }, signal: { aborted: false }, ...(selection === undefined ? {} : { modelSelection: selection }) },
     async () => ({ kind: 'accept', messages: [] }),
   )
 }
@@ -77,7 +78,7 @@ test('硬伤：接管重试 + 选择翻兜底 + 播报入队 + 日志', async ()
   assert.equal(notice.source.kind, 'model-fallback-mini')
   assert.equal(notice.source.form, 'notice')
   assert.equal(typeof notice.id, 'string')
-  assert.match(notice.source.summary, /正在切 fb\/m2/)
+  assert.match(notice.source.summary, /切 fb\/m2/)
   assert.ok(notice.source.summary.length <= 120)
   // 注入后即删：第二次 pre-step 不再追加
   const again = await firePreStep(ctx)
@@ -259,4 +260,39 @@ test('忙词：台账按 step 隔离，新 step 重新有 3 次退避', async ()
   const r = await fireError(ctx, { failure: busy, step: 2 })
   assert.deepEqual(r.action, { kind: 'retry' })
   assert.equal(ctx.__selections.length, 0)
+})
+
+// ── 13. v0.2.2：本步 selection 原地改写（loop 冻结 decision.selection，selectSession 只管下一步）──
+test('换跳原地改写本步 selection：重试真打兜底路由', async () => {
+  const ctx = makeCtx()
+  apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
+  const sel = { provider: 'main', model: 'm1', reasoningEffort: 'high' }
+  await firePreStep(ctx, 's1', sel)                                // pre-step 捕获引用
+  await fireError(ctx, { failure: hard(), step: 1 })               // 硬伤换跳
+  assert.equal(sel.provider, 'fb')                                 // 原地改写生效
+  assert.equal(sel.model, 'm2')
+  assert.equal(sel.reasoningEffort, undefined)                     // effort 剥掉（新模型未必支持）
+  assert.ok(ctx.__logs.some(l => String(l.args[0]).includes('selection mutated')))
+})
+
+test('无 selection 的 pre-step（旧假件形态）：不炸，换跳照常', async () => {
+  const ctx = makeCtx()
+  apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
+  await firePreStep(ctx)                                           // decision 无 selection
+  const { action } = await fireError(ctx, { failure: hard(), step: 1 })
+  assert.deepEqual(action, { kind: 'retry' })
+})
+
+// ── 14. v0.2.2：同一步多次换跳播报累加，不互相覆盖 ─────────────────
+test('播报累加：两步换跳合成一条多行播报', async () => {
+  const ctx = makeCtx()
+  apply(ctx, { fallbacks: [{ provider: 'A', model: 'm' }, { provider: 'B', model: 'm' }] })
+  await fireError(ctx, { failure: hard('QUOTA', 'x'), step: 1 })   // → A
+  await fireError(ctx, { provider: 'A', failure: hard('SERVER', 'y'), step: 1 })  // → B
+  const decision = await firePreStep(ctx)
+  assert.equal(decision.messages.length, 1)
+  const text = decision.messages[0].content[0].text
+  assert.match(text, /切 A\/m/)
+  assert.match(text, /切 B\/m/)
+  assert.ok(text.length <= 120 * 3 + 20)                           // 三行上限，不炸 summary 预算
 })
