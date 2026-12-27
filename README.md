@@ -9,8 +9,9 @@
 
 一次对话常常死在主模型上：额度用完、429 限流、token 失效、上游 5xx。
 默认行为是这一轮直接报错，用户要自己换个模型再问一遍。
-本插件在 `llm/stream` 走查里识别这类**硬伤**，当场改道到备用路由，并把改道事实先播报
-一句，让对话里的上下文是连贯的。
+本插件在 `agent/request-finish` 瀑布里识别这类**硬伤**（DSH 0.4.0 起；官方 `llm-retry`
+先按错误码退避重试，重试耗尽或码不可重试时才切备用），改道到备用路由，并把改道事实先播报一句，
+让对话里的上下文是连贯的。
 
 ## 工作方式
 
@@ -131,6 +132,12 @@ dsh plugin --profile web add http://192.168.2.108:8901/dsh-model-fallback-mini-0
 ```bash
 node --test test/*.test.mjs
 ```
+
+## DSH 0.4.0 兼容（2026-12-27）
+
+- `agent/request-error` 在 DSH 0.4.0-rc.1 已移除，监听器迁到 `agent/request-finish`；该事件每次尝试结束都会触发（成功也触发），所以先判 `reason.kind === 'error' || 'aborted'`，失败信息取 `reason.failure`，provider 取 `config.provider`。
+- `engines.dsh`：`>=0.4.0-rc.1 <0.5.0-0`；版本 `0.2.2 → 0.2.3`。
+- 验证：`node --test test/*.test.mjs` **41/41**（新增「成功尝试放行」用例）。
 
 ## 许可
 

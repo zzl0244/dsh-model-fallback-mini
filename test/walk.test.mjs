@@ -1,4 +1,4 @@
-// v0.2.0 挪层单测：agent/request-error 瀑布 + agent/request 方言剥离 + pre-step 播报。
+// 单测：agent/request-finish 瀑布（v0.2.3，DSH 0.4.0）+ agent/request 方言剥离 + pre-step 播报。
 // 通过 apply(ctx, config) 注册真实监听器后驱动，不直接调内部函数。
 // 瀑布语义：监听器返回 {kind:'retry'} = 接管；调 next() = 放行；默认 undefined = 终止。
 import { test } from 'node:test'
@@ -10,7 +10,7 @@ busyPolicy.delaysMs = [0, 0, 0]
 
 // ── 假件 ──────────────────────────────────────────────
 function makeCtx(modelInfo) {
-  const listeners = { 'agent/request-error': [], 'agent/request': [], 'agent/pre-step': [] }
+  const listeners = { 'agent/request-finish': [], 'agent/request': [], 'agent/pre-step': [] }
   const logs = []
   const selections = []
   const ctx = {
@@ -35,11 +35,13 @@ function makeCtx(modelInfo) {
 
 const hard = (code = 'QUOTA', message = 'quota exceeded') => ({ code, message })
 
-// 驱动 agent/request-error 瀑布；next 记录是否被放行。
-async function fireError(ctx, { provider = 'main', failure, turn = 1, step = 1, sessionId = 's1', aborted = false } = {}) {
+// 驱动 agent/request-finish 瀑布；next 记录是否被放行。
+// kind 缺省按 aborted 推导（true→aborted，否则 error）；成功尝试传 kind:'stop'。
+async function fireFinish(ctx, { provider = 'main', failure, turn = 1, step = 1, sessionId = 's1', aborted = false, kind } = {}) {
   let delegated = false
-  const action = await ctx.__listeners['agent/request-error'][0](
-    { agent: { session: { id: sessionId } }, turn, step, provider, failure, signal: { aborted } },
+  const reason = { kind: kind ?? (aborted ? 'aborted' : 'error'), failure }
+  const action = await ctx.__listeners['agent/request-finish'][0](
+    { agent: { session: { id: sessionId } }, turn, step, config: { provider, model: 'm' }, reason, signal: { aborted } },
     async () => { delegated = true; return undefined },
   )
   return { action, delegated }
@@ -61,11 +63,22 @@ async function firePreStep(ctx, sessionId = 's1', selection = undefined) {
   )
 }
 
+// ── 0. v0.2.3：成功尝试也会触发 request-finish，必须放行 ──────────
+test('成功尝试（reason.kind=stop）：next() 放行，不切不播报', async () => {
+  const ctx = makeCtx()
+  apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
+  const { action, delegated } = await fireFinish(ctx, { kind: 'stop' })
+  assert.equal(action, undefined)
+  assert.equal(delegated, true)
+  assert.equal(ctx.__selections.length, 0)
+  assert.equal(ctx.__logs.some(l => String(l.args[0]).includes('fallback switch')), false)
+})
+
 // ── 1. 硬伤 → {kind:'retry'} + 同步选择 + 播报 + 日志 ──────────────
 test('硬伤：接管重试 + 选择翻兜底 + 播报入队 + 日志', async () => {
   const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const { action, delegated } = await fireError(ctx, { failure: hard() })
+  const { action, delegated } = await fireFinish(ctx, { failure: hard() })
   assert.deepEqual(action, { kind: 'retry' })
   assert.equal(delegated, false)
   assert.deepEqual(ctx.__selections, [{ provider: 'fb', model: 'm2' }])
@@ -89,15 +102,15 @@ test('硬伤：接管重试 + 选择翻兜底 + 播报入队 + 日志', async ()
 test('tried 集合：A 挂后选 B，不重试 A；全挂 next() 终止', async () => {
   const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'A', model: 'm' }, { provider: 'B', model: 'm' }] })
-  const r1 = await fireError(ctx, { failure: hard('QUOTA', 'x') })
+  const r1 = await fireFinish(ctx, { failure: hard('QUOTA', 'x') })
   assert.deepEqual(r1.action, { kind: 'retry' })
   assert.deepEqual(ctx.__selections.at(-1), { provider: 'A', model: 'm' })
   // A 挂（同 step 再失败，provider=A）→ 选 B
-  const r2 = await fireError(ctx, { provider: 'A', failure: hard('SERVER', 'A 挂') })
+  const r2 = await fireFinish(ctx, { provider: 'A', failure: hard('SERVER', 'A 挂') })
   assert.deepEqual(r2.action, { kind: 'retry' })
   assert.deepEqual(ctx.__selections.at(-1), { provider: 'B', model: 'm' })
   // B 挂 → 全试完，放行（失败终止）
-  const r3 = await fireError(ctx, { provider: 'B', failure: hard('SERVER', 'B 挂') })
+  const r3 = await fireFinish(ctx, { provider: 'B', failure: hard('SERVER', 'B 挂') })
   assert.equal(r3.action, undefined)
   assert.equal(r3.delegated, true)
 })
@@ -106,7 +119,7 @@ test('tried 集合：A 挂后选 B，不重试 A；全挂 next() 终止', async 
 test('软故障：放行宿主，不切不播报', async () => {
   const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const { action, delegated } = await fireError(ctx, { failure: hard('TIMEOUT', 'slow') })
+  const { action, delegated } = await fireFinish(ctx, { failure: hard('TIMEOUT', 'slow') })
   assert.equal(action, undefined)
   assert.equal(delegated, true)
   assert.equal(ctx.__selections.length, 0)
@@ -118,7 +131,7 @@ test('软故障：放行宿主，不切不播报', async () => {
 test('abort：硬伤但用户已停止 → 放行，不切', async () => {
   const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const { action, delegated } = await fireError(ctx, { failure: hard(), aborted: true })
+  const { action, delegated } = await fireFinish(ctx, { failure: hard(), aborted: true })
   assert.equal(action, undefined)
   assert.equal(delegated, true)
   assert.equal(ctx.__selections.length, 0)
@@ -128,10 +141,10 @@ test('abort：硬伤但用户已停止 → 放行，不切', async () => {
 test('tried 按 session|turn|step 隔离：新 step 重新从主路由开始', async () => {
   const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const r1 = await fireError(ctx, { failure: hard(), step: 1 })
+  const r1 = await fireFinish(ctx, { failure: hard(), step: 1 })
   assert.deepEqual(r1.action, { kind: 'retry' })
   // step 2 再次硬伤：fb 在 step 1 已试过，但 step 2 是独立键 → 仍可切 fb
-  const r2 = await fireError(ctx, { failure: hard(), step: 2 })
+  const r2 = await fireFinish(ctx, { failure: hard(), step: 2 })
   assert.deepEqual(r2.action, { kind: 'retry' })
   assert.equal(ctx.__selections.length, 2)
 })
@@ -140,9 +153,9 @@ test('tried 按 session|turn|step 隔离：新 step 重新从主路由开始', a
 test('heads：provider 命中接管，不命中放行', async () => {
   const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }], heads: [{ provider: 'main', model: 'm1' }] })
-  const r1 = await fireError(ctx, { failure: hard() })
+  const r1 = await fireFinish(ctx, { failure: hard() })
   assert.deepEqual(r1.action, { kind: 'retry' })
-  const r2 = await fireError(ctx, { provider: 'other', failure: hard() })
+  const r2 = await fireFinish(ctx, { provider: 'other', failure: hard() })
   assert.equal(r2.action, undefined)
   assert.equal(r2.delegated, true)
 })
@@ -168,14 +181,14 @@ test('agent/request：主路由（非兜底、无台账）不动', async () => {
 test('reactive repair：effort 不支持 → {kind:retry}，重试请求已剥；同字段不再修', async () => {
   const ctx = makeCtx({ reasoning: { efforts: [] }, defaultMaxTokens: 8000 })
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const r1 = await fireError(ctx, { failure: hard('UNSUPPORTED_REASONING_EFFORT', 'not supported') })
+  const r1 = await fireFinish(ctx, { failure: hard('UNSUPPORTED_REASONING_EFFORT', 'not supported') })
   assert.deepEqual(r1.action, { kind: 'retry' })
   assert.ok(ctx.__logs.some(l => String(l.args[0]).includes('fallback repair')))
   // 重试请求到达 agent/request：台账在场 → 无条件剥 effort
   const out = await fireRequest(ctx, { provider: 'main', model: 'm1', reasoningEffort: 'high' })
   assert.equal(out.reasoningEffort, undefined)
   // 同 step 再次同类失败：台账挡第二次 repair → 它不在硬集 ⇒ 软 ⇒ 放行
-  const r2 = await fireError(ctx, { failure: hard('UNSUPPORTED_REASONING_EFFORT', 'again') })
+  const r2 = await fireFinish(ctx, { failure: hard('UNSUPPORTED_REASONING_EFFORT', 'again') })
   assert.equal(r2.action, undefined)
   assert.equal(r2.delegated, true)
 })
@@ -184,7 +197,7 @@ test('reactive repair：effort 不支持 → {kind:retry}，重试请求已剥�
 test('reactive repair：max_tokens 拒绝 → retry + 重试请求剥 maxTokens', async () => {
   const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const r = await fireError(ctx, { failure: hard('INVALID_REQUEST', 'max_tokens is invalid: too large') })
+  const r = await fireFinish(ctx, { failure: hard('INVALID_REQUEST', 'max_tokens is invalid: too large') })
   assert.deepEqual(r.action, { kind: 'retry' })
   const out = await fireRequest(ctx, { provider: 'main', model: 'm1', maxTokens: 99999 })
   assert.equal(out.maxTokens, undefined)
@@ -193,7 +206,7 @@ test('reactive repair：max_tokens 拒绝 → retry + 重试请求剥 maxTokens'
 test('reactive repair 判据：INVALID_REQUEST 无 max_tokens 文案 → 不修', async () => {
   const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const { action, delegated } = await fireError(ctx, { failure: hard('INVALID_REQUEST', 'bad image') })
+  const { action, delegated } = await fireFinish(ctx, { failure: hard('INVALID_REQUEST', 'bad image') })
   assert.equal(action, undefined)
   assert.equal(delegated, true)
 })
@@ -202,7 +215,7 @@ test('reactive repair 判据：INVALID_REQUEST 无 max_tokens 文案 → 不修'
 test('pre-step：reject 决策直通，播报保留待下次', async () => {
   const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  await fireError(ctx, { failure: hard() })
+  await fireFinish(ctx, { failure: hard() })
   const rejectDecision = await ctx.__listeners['agent/pre-step'][0](
     { agent: { session: { id: 's1' } }, signal: { aborted: false } },
     async () => ({ kind: 'reject', reason: 'x' }),
@@ -216,7 +229,7 @@ test('pre-step：reject 决策直通，播报保留待下次', async () => {
 test('额度词表：软码但命中「余额不足」→ 按硬伤切', async () => {
   const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
-  const { action } = await fireError(ctx, { failure: hard('INVALID_REQUEST', '账户 余额不足') })
+  const { action } = await fireFinish(ctx, { failure: hard('INVALID_REQUEST', '账户 余额不足') })
   assert.deepEqual(action, { kind: 'retry' })
 })
 
@@ -227,13 +240,13 @@ test('忙词：前 3 次原路由退避重试（不切兜底），第 4 次才�
   const busy = hard('SERVER', '模型服务当前繁忙')
   // 第 1~3 次（同 step）：忙退避 → {kind:'retry'}，不动会话选择
   for (let i = 1; i <= 3; i++) {
-    const r = await fireError(ctx, { failure: busy, step: 1 })
+    const r = await fireFinish(ctx, { failure: busy, step: 1 })
     assert.deepEqual(r.action, { kind: 'retry' }, `第 ${i} 次应忙退避`)
     assert.equal(ctx.__selections.length, 0)
   }
   assert.ok(ctx.__logs.filter(l => String(l.args[0]).includes('fallback busy retry')).length === 3)
   // 同 step 第 4 次：次数用完 → 硬伤切兜底
-  const r4 = await fireError(ctx, { failure: busy, step: 1 })
+  const r4 = await fireFinish(ctx, { failure: busy, step: 1 })
   assert.deepEqual(r4.action, { kind: 'retry' })
   assert.deepEqual(ctx.__selections, [{ provider: 'fb', model: 'm2' }])
 })
@@ -242,8 +255,8 @@ test('忙词：次数用完且码为软 → 放行宿主（不切）', async () 
   const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
   const busySoft = hard('TIMEOUT', 'service busy, try again later')
-  for (let i = 1; i <= 3; i++) await fireError(ctx, { failure: busySoft, step: 1 })
-  const r = await fireError(ctx, { failure: busySoft, step: 1 })
+  for (let i = 1; i <= 3; i++) await fireFinish(ctx, { failure: busySoft, step: 1 })
+  const r = await fireFinish(ctx, { failure: busySoft, step: 1 })
   assert.equal(r.action, undefined)                                // TIMEOUT 软码 + 忙次数用完 → next()
   assert.equal(r.delegated, true)
   assert.equal(ctx.__selections.length, 0)
@@ -253,11 +266,11 @@ test('忙词：台账按 step 隔离，新 step 重新有 3 次退避', async ()
   const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
   const busy = hard('SERVER', '模型服务当前繁忙')
-  await fireError(ctx, { failure: busy, step: 1 })
-  await fireError(ctx, { failure: busy, step: 1 })
-  await fireError(ctx, { failure: busy, step: 1 })
+  await fireFinish(ctx, { failure: busy, step: 1 })
+  await fireFinish(ctx, { failure: busy, step: 1 })
+  await fireFinish(ctx, { failure: busy, step: 1 })
   // step 1 用完；step 2 独立计数 → 仍退避不切
-  const r = await fireError(ctx, { failure: busy, step: 2 })
+  const r = await fireFinish(ctx, { failure: busy, step: 2 })
   assert.deepEqual(r.action, { kind: 'retry' })
   assert.equal(ctx.__selections.length, 0)
 })
@@ -268,7 +281,7 @@ test('换跳原地改写本步 selection：重试真打兜底路由', async () =
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
   const sel = { provider: 'main', model: 'm1', reasoningEffort: 'high' }
   await firePreStep(ctx, 's1', sel)                                // pre-step 捕获引用
-  await fireError(ctx, { failure: hard(), step: 1 })               // 硬伤换跳
+  await fireFinish(ctx, { failure: hard(), step: 1 })               // 硬伤换跳
   assert.equal(sel.provider, 'fb')                                 // 原地改写生效
   assert.equal(sel.model, 'm2')
   assert.equal(sel.reasoningEffort, undefined)                     // effort 剥掉（新模型未必支持）
@@ -279,7 +292,7 @@ test('无 selection 的 pre-step（旧假件形态）：不炸，换跳照常', 
   const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'fb', model: 'm2' }] })
   await firePreStep(ctx)                                           // decision 无 selection
-  const { action } = await fireError(ctx, { failure: hard(), step: 1 })
+  const { action } = await fireFinish(ctx, { failure: hard(), step: 1 })
   assert.deepEqual(action, { kind: 'retry' })
 })
 
@@ -287,8 +300,8 @@ test('无 selection 的 pre-step（旧假件形态）：不炸，换跳照常', 
 test('播报累加：两步换跳合成一条多行播报', async () => {
   const ctx = makeCtx()
   apply(ctx, { fallbacks: [{ provider: 'A', model: 'm' }, { provider: 'B', model: 'm' }] })
-  await fireError(ctx, { failure: hard('QUOTA', 'x'), step: 1 })   // → A
-  await fireError(ctx, { provider: 'A', failure: hard('SERVER', 'y'), step: 1 })  // → B
+  await fireFinish(ctx, { failure: hard('QUOTA', 'x'), step: 1 })   // → A
+  await fireFinish(ctx, { provider: 'A', failure: hard('SERVER', 'y'), step: 1 })  // → B
   const decision = await firePreStep(ctx)
   assert.equal(decision.messages.length, 1)
   const text = decision.messages[0].content[0].text

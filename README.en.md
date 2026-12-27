@@ -11,8 +11,10 @@
 
 A conversation often dies on the primary model: quota exhausted, HTTP 429, an invalid token,
 an upstream 5xx. The default behaviour is an outright error, and the user has to switch models
-and ask again. This plugin watches `llm/stream` for such **hard failures**, reroutes on the
-spot, and announces the reroute first so the conversation stays coherent.
+and ask again. This plugin watches the `agent/request-finish` waterfall for such **hard failures** (DSH 0.4.0+;
+the official `llm-retry` gets its backoff retries first, and the fallback only takes over once
+those are exhausted or the error code is not retryable), reroutes, and announces the reroute
+first so the conversation stays coherent.
 
 ## How it works
 
@@ -139,6 +141,12 @@ dsh plugin --profile web add http://192.168.2.108:8901/dsh-model-fallback-mini-0
 ```bash
 node --test test/*.test.mjs
 ```
+
+## DSH 0.4.0 compatibility (2026-12-27)
+
+- `agent/request-error` was removed in DSH 0.4.0-rc.1; the listener moved to `agent/request-finish`. That event fires for every finished attempt (including successful ones), so the listener first checks `reason.kind === 'error' || 'aborted'`, then reads the failure from `reason.failure` and the provider from `config.provider`.
+- `engines.dsh`: `>=0.4.0-rc.1 <0.5.0-0`; version `0.2.2 → 0.2.3`.
+- Verified: `node --test test/*.test.mjs` **41/41** (added the successful-attempt pass-through case).
 
 ## License
 
